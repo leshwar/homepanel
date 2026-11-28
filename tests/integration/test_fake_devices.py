@@ -6,6 +6,7 @@ Each test starts a tiny local server that behaves like the device or service
 import asyncio
 import json
 import os
+import shutil
 import tempfile
 import unittest
 
@@ -225,6 +226,37 @@ class LGSoundbarAdapterTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(AdapterError) as cm:
             await self.adapter.setup(dev)
         self.assertIn("same Wi-Fi", str(cm.exception))
+
+    async def test_moved_sound_bar_is_found_again_through_the_service(self):
+        """Real sockets: the saved address stops answering, the sound bar now listens elsewhere,
+        another sound bar (different MAC) answers too. The service follows it and saves the address."""
+        from app.core.service import HomeService
+        moved = await asyncio.start_server(self.fake.handle, "127.0.0.2", self.port)   # same bar, new address
+        decoy = FakeSoundbar()
+        decoy.product = {"s_model_name": "SN5Y", "s_dev_mac": "aa:bb:cc:dd:ee:99"}
+        decoy_server = await asyncio.start_server(decoy.handle, "127.0.0.3", self.port)
+        self.server.close()
+        await self.server.wait_closed()                                  # 127.0.0.1 no longer answers
+        self.mod.local_subnet_hosts = lambda: ["127.0.0.1", "127.0.0.2", "127.0.0.3"]
+        data = tempfile.mkdtemp()
+        svc = HomeService(data)
+        try:
+            dev = Device(id="sb", adapter="lg_soundbar", name="Den Soundbar", kind=Kind.SPEAKER,
+                         caps=list(self.mod.CAPS), config={"ip": "127.0.0.1", "mac": "AA:BB:CC:DD:EE:01"})
+            svc.store.devices[dev.id] = dev
+            svc.adapters["lg_soundbar"] = self.adapter
+            await svc.refresh("sb")
+            self.assertIs(svc.store.devices["sb"].state["on"], True)
+            self.assertEqual(svc.store.devices["sb"].config["ip"], "127.0.0.2")
+            with open(os.path.join(data, "homepanel.json")) as f:
+                saved = json.load(f)
+            self.assertEqual(next(d for d in saved["devices"] if d["id"] == "sb")["config"]["ip"], "127.0.0.2")
+            self.assertNotIn("127.0.0.", json.dumps(svc.public_device(svc.store.devices["sb"])))  # never shown
+            self.assertEqual(decoy.sets, [])
+        finally:
+            for s in (moved, decoy_server):
+                s.close()
+            shutil.rmtree(data, ignore_errors=True)
 
     async def test_device_reported_unknown_mode_keeps_its_wire_id(self):
         self.fake.eq = {"i_curr_eq": 26, "ai_eq_list": [19, 15, 26]}

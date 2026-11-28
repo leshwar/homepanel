@@ -295,6 +295,12 @@ or pairing is needed by HomePanel. Use the LG Soundbar app for the S95TR, not Th
    **Device-reported modes**, without guessed preset names. Format-dependent
    entries such as Dolby Atmos are also advanced, not promised selectable EQ presets.
 
+If your router later gives the sound bar a new address, the panel finds it again
+by itself: when the saved address stops answering, it looks for the sound bar with
+the same MAC address on your network (at most once a minute) and saves the new
+address. To avoid address changes altogether, reserve an address for the sound bar
+(and your TV) in your router's DHCP settings.
+
 It works while the TV is off, and alongside the TV: volume changed with the TV
 remote shows up on the panel within about 10 seconds. The power button puts the
 sound bar in standby and wakes it, as long as its network stays on in standby

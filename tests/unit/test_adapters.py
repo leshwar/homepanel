@@ -230,6 +230,67 @@ class LGSoundbar(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.link.sets, [])
 
 
+class LGSoundbarMoved(unittest.IsolatedAsyncioTestCase):
+    """The router gave the sound bar a new address: find it again by its own MAC, and only then."""
+
+    def setUp(self):
+        from app.adapters import lg_soundbar
+        self.mod = lg_soundbar
+        self.saved = (lg_soundbar.Link.open, lg_soundbar.scan_ports, lg_soundbar.local_subnet_hosts)
+        mine = {k: dict(v) for k, v in SOUNDBAR_REPLIES.items()}
+        other = {**{k: dict(v) for k, v in SOUNDBAR_REPLIES.items()},
+                 "PRODUCT_INFO": {"s_model_name": "SN5Y", "s_dev_mac": "AA:BB:CC:00:00:99"}}
+        self.at = {"192.0.2.3": mine, "192.0.2.7": other}      # who answers where now
+        self.opened, self.scans = [], []
+
+        async def fake_open(ip, port=lg_soundbar.PORT, timeout=4.0):
+            self.opened.append(ip)
+            if ip not in self.at:
+                raise OSError("no route")
+            return FakeSoundbarLink(self.at[ip])
+
+        async def fake_scan(hosts, ports):
+            self.scans.append(list(hosts))
+            return {h: ports[0] for h in hosts if h in self.at}
+        lg_soundbar.Link.open = staticmethod(fake_open)
+        lg_soundbar.scan_ports = fake_scan
+        lg_soundbar.local_subnet_hosts = lambda: ["192.0.2.3", "192.0.2.7", "192.0.2.10"]
+        self.adapter = lg_soundbar.LGSoundbarAdapter({}, tempfile.mkdtemp())
+        self.dev = Device(id="sb", adapter="lg_soundbar", name="Sound bar", kind=Kind.SPEAKER,
+                          caps=list(lg_soundbar.CAPS), config={"ip": "192.0.2.10", "mac": "28:87:61:91:35:3C"})
+
+    def tearDown(self):
+        self.mod.Link.open, self.mod.scan_ports, self.mod.local_subnet_hosts = self.saved
+
+    async def test_found_at_its_new_address_by_mac(self):
+        state = await self.adapter.refresh(self.dev)
+        self.assertEqual(self.dev.config["ip"], "192.0.2.3")           # the one with its MAC, not the other bar
+        self.assertIs(state["on"], True)
+        self.assertNotIn("error", state)
+        self.assertEqual(self.scans, [["192.0.2.3", "192.0.2.7"]])     # the old address isn't scanned again
+        await self.adapter.command(self.dev, Action.MUTE, True)           # and commands go there too
+        self.assertEqual(self.opened[-1], "192.0.2.3")
+
+    async def test_nothing_with_its_mac_changes_nothing_and_waits_a_minute(self):
+        self.at.pop("192.0.2.3")
+        for _ in range(2):
+            state = await self.adapter.refresh(self.dev)
+            self.assertIn("power is unknown", state["error"])
+        self.assertEqual(self.dev.config["ip"], "192.0.2.10")
+        self.assertEqual(len(self.scans), 1)                            # not a scan every poll
+        self.adapter._recover_after["sb"] = 0                           # a minute later
+        await self.adapter.refresh(self.dev)
+        self.assertEqual(len(self.scans), 2)
+
+    async def test_without_a_saved_mac_it_never_guesses(self):
+        self.dev.config.pop("mac")
+        state = await self.adapter.refresh(self.dev)
+        self.assertIn("power is unknown", state["error"])
+        self.assertEqual((self.dev.config["ip"], self.scans), ("192.0.2.10", []))
+        with self.assertRaises(ConnectionError):
+            await self.adapter.command(self.dev, Action.MUTE, True)
+
+
 class NetHelpers(unittest.TestCase):
     def test_parse_color(self):
         self.assertEqual(net.parse_color("#0080ff"), {"r": 0, "g": 128, "b": 255})

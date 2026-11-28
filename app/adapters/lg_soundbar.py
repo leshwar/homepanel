@@ -9,6 +9,10 @@ The protocol is small, so it is implemented here with asyncio rather than throug
 the `temescal` library Home Assistant uses (blocking sockets with a listener
 thread). Only `cryptography` is needed for AES.
 
+If the router gives the sound bar a new address, the panel finds it again: when the saved
+address stops answering, it looks for a sound bar on the local network whose own MAC
+address matches the one saved for it (at most once a minute), and saves the new address.
+
 Each message on the wire: 0x10, a 4-byte big-endian length, then the AES-256-CBC
 ciphertext (PKCS#7 padding) of a JSON object such as
 {"cmd": "get", "msg": "SPK_LIST_VIEW_INFO"}. The sound bar replies with
@@ -18,12 +22,17 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import struct
+import time
 
 from ..core.adapter import Action, AdapterError, Cap, Device, DeviceAdapter, Field, Found, Kind, register
 from ..core.net import local_subnet_hosts, mac_from_arp, normalize_mac, scan_ports
 
+log = logging.getLogger("homepanel.lg_soundbar")
+
 PORT = 9741
+RECOVERY_INTERVAL = 60.0         # look for a moved sound bar at most this often
 _KEY = b"T^&*J%^7tr~4^%^&I(o%^!jIJ__+a0 k"   # shared by every LG sound bar, not a secret
 _IV = b"'%^Ur7gy$~t+f)%@"
 
@@ -186,6 +195,7 @@ class LGSoundbarAdapter(DeviceAdapter):
         self._locks: dict[str, asyncio.Lock] = {}
         self._volume_range: dict[str, tuple[int, int]] = {}
         self._offered_inputs: dict[str, list[int]] = {}
+        self._recover_after: dict[str, float] = {}
 
     # --- discovery ------------------------------------------------------------
     async def discover(self, timeout=6.0):
@@ -232,8 +242,48 @@ class LGSoundbarAdapter(DeviceAdapter):
         try:
             return await Link.open(device.config["ip"], int(device.config.get("port") or PORT))
         except (OSError, asyncio.TimeoutError):
-            raise ConnectionError(f"Can't reach the sound bar at {device.config['ip']}. "
-                                  "Check that it's plugged in and on the same Wi-Fi as the panel.")
+            pass
+        if await self._rediscover(device):
+            try:
+                return await Link.open(device.config["ip"], int(device.config.get("port") or PORT))
+            except (OSError, asyncio.TimeoutError):
+                pass
+        raise ConnectionError(f"Can't reach the sound bar at {device.config['ip']}. "
+                              "Check that it's plugged in and on the same Wi-Fi as the panel.")
+
+    async def _rediscover(self, device: Device) -> bool:
+        """The saved address stopped answering: look for this same sound bar (by its own MAC
+        address, which it reports itself) elsewhere on the local network, and save its new address.
+        Only with a saved MAC, only an exact match, and at most once a minute per sound bar."""
+        saved_mac = normalize_mac(device.config.get("mac"))
+        if not saved_mac or time.monotonic() < self._recover_after.get(device.id, 0):
+            return False
+        self._recover_after[device.id] = time.monotonic() + RECOVERY_INTERVAL
+        old = device.config.get("ip")
+        try:
+            open_hosts = await scan_ports([h for h in local_subnet_hosts() if h != old], (PORT,))
+        except OSError:
+            return False
+        for ip in sorted(open_hosts):
+            try:
+                link = await Link.open(ip, open_hosts[ip], 3)
+                try:
+                    product = (await link.ask(PRODUCT, timeout=3)).get(PRODUCT, {})
+                finally:
+                    await link.close()
+            except (OSError, asyncio.TimeoutError, ValueError, asyncio.IncompleteReadError):
+                continue
+            if normalize_mac(product.get("s_dev_mac")) != saved_mac:
+                continue
+            device.config["ip"] = ip
+            if open_hosts[ip] != PORT:
+                device.config["port"] = open_hosts[ip]
+            else:
+                device.config.pop("port", None)
+            self._recover_after.pop(device.id, None)
+            log.info("%s: found at a new address (was %s, now %s)", device.name, old, ip)
+            return True
+        return False
 
     async def setup(self, device: Device):
         try:
